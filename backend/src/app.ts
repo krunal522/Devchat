@@ -19,6 +19,7 @@ import channelRoutes from './modules/channels/channel.routes.js';
 import messageRoutes from './modules/messages/message.routes.js';
 import uploadRoutes from './modules/uploads/upload.routes.js';
 import adminRoutes from './modules/admin/admin.routes.js';
+import { getLastImageStatus } from './modules/ai/ai.service.js';
 
 const app = express();
 
@@ -108,7 +109,8 @@ app.get(['/health', '/api/health'], (_req, res) => {
       hasGeminiKey: Boolean(k),
       geminiKeyPrefix: k ? `${k.substring(0, 7)}...${k.slice(-4)}` : 'MISSING',
       hasHfKey: Boolean(hf),
-      imageEngine: hf ? 'Black Forest Labs FLUX.1 (Ultra-HD)' : 'Pollinations AI (Free Tier)',
+      imageEngine: hf ? 'Gemini Image / FLUX.1 (Multi-Engine)' : 'Gemini Image / Pollinations (Multi-Engine)',
+      lastImageStatus: getLastImageStatus(),
     },
   });
 });

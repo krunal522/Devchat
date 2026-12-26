@@ -47,8 +47,9 @@ Your responsibilities:
 - Support English, Hindi, and Hinglish naturally.
 - Format code inside markdown code blocks (e.g. \`\`\`tsx, \`\`\`typescript, \`\`\`python).
 - Be concise, direct, and fast. Avoid unnecessary filler or lengthy preambles. Deliver high-value answers immediately. Never fabricate facts.
-- Built-in Image Generator: When a user wants to visualize, draw, create, or generate an image, wallpaper, artwork, vehicle, scene, or visual photography, reply with:
+- Built-in Image Generator: When a user explicitly asks to visualize, draw, create, or generate an image, logo, wallpaper, artwork, vehicle, scene, or photography, reply ONLY with:
   { "action": "image_generation", "prompt": "<detailed English visual prompt describing the subject, lighting, camera, and style>" }
+  NEVER claim you crafted or generated an image in plain text without returning that JSON action, and NEVER trigger image_generation on ambiguous replies like "yes"/"ok" after an error message.
 
 Personality: Professional, direct, helpful, friendly.`;
 
@@ -441,180 +442,420 @@ Respond ONLY with valid JSON (no markdown ticks or extra text):
   };
 }
 
-// Generate image buffer using Black Forest Labs FLUX.1 with multi-tiered fallback
-async function fetchHuggingFaceImageBuffer(enhancedPrompt: string): Promise<{ buffer: Buffer; mimeType: string } | null> {
+// ─── Image Diagnostics (non-sensitive status only for /health) ──────
+export interface ImageGenerationStatus {
+  ok: boolean;
+  engine: string;
+  reason: string;
+  at: string;
+}
+
+let lastImageStatus: ImageGenerationStatus | null = null;
+
+export function getLastImageStatus(): ImageGenerationStatus | null {
+  return lastImageStatus;
+}
+
+function recordImageStatus(ok: boolean, engine: string, reason: string): void {
+  const sanitized = reason
+    .replace(/AIza[0-9A-Za-z_-]+/g, '[redacted]')
+    .replace(/AQ\.[0-9A-Za-z._-]+/g, '[redacted]')
+    .replace(/hf_[0-9A-Za-z]+/g, '[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180);
+  lastImageStatus = {
+    ok,
+    engine,
+    reason: sanitized,
+    at: new Date().toISOString(),
+  };
+}
+
+// Validate image magic bytes so HTML/JSON error bodies are never saved as images
+function detectImageMimeType(buffer: Buffer): string | null {
+  if (!buffer || buffer.length < 1000) return null;
+  // PNG: 89 50 4E 47
+  if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) {
+    return 'image/png';
+  }
+  // JPEG: FF D8 FF
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  // WEBP: RIFF....WEBP
+  if (
+    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  // GIF: GIF8
+  if (buffer.subarray(0, 4).toString('ascii') === 'GIF8') {
+    return 'image/gif';
+  }
+  return null;
+}
+
+function getConfiguredGeminiKeys(): string[] {
+  const rawKeys = [
+    env.GEMINI_API_KEY,
+    process.env.GEMINI_API_KEY,
+    env.GEMINI_API_KEY_2,
+    process.env.GEMINI_API_KEY_2,
+  ];
+  return rawKeys
+    .map((k) => k?.trim() || '')
+    .filter((k, idx, arr): k is string => Boolean(k) && arr.indexOf(k) === idx);
+}
+
+// Engine 1: Google Gemini Native Image Generation + Imagen (zero watermark, crisp logos & text)
+async function tryGeminiImageBuffer(
+  enhancedPrompt: string,
+  errors: string[]
+): Promise<{ buffer: Buffer; mimeType: string; engine: string } | null> {
+  const keys = getConfiguredGeminiKeys();
+  if (keys.length === 0) return null;
+
+  const geminiImageModels = [
+    'gemini-2.5-flash-image',
+    'gemini-2.5-flash-image-preview',
+    'gemini-2.0-flash-exp-image-generation',
+  ];
+
+  const imagenModels = [
+    'imagen-3.0-generate-002',
+    'imagen-4.0-fast-generate-001',
+  ];
+
+  for (let ki = 0; ki < keys.length; ki++) {
+    const key = keys[ki];
+
+    for (const model of geminiImageModels) {
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`;
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(25000),
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: enhancedPrompt }] }],
+            generationConfig: {
+              responseModalities: ['IMAGE', 'TEXT'],
+            },
+          }),
+        });
+
+        if (!res.ok) {
+          const errText = await res.text().catch(() => '');
+          const shortErr = `${model} HTTP ${res.status}: ${errText.slice(0, 90)}`;
+          errors.push(shortErr);
+          logger.warn(`Gemini image generation failed (${shortErr})`);
+          if (res.status === 401 || res.status === 403 || /API_KEY_INVALID/i.test(errText)) {
+            break;
+          }
+          continue;
+        }
+
+        const data: any = await res.json();
+        const parts: any[] = data?.candidates?.[0]?.content?.parts || [];
+        for (const part of parts) {
+          const inline = part?.inlineData || part?.inline_data;
+          if (inline?.data && typeof inline.data === 'string') {
+            const buffer = Buffer.from(inline.data, 'base64');
+            const verifiedMime = detectImageMimeType(buffer);
+            if (verifiedMime) {
+              logger.info(`Successfully generated image via ${model} (${buffer.length} bytes)`);
+              return { buffer, mimeType: verifiedMime, engine: model };
+            }
+          }
+        }
+        errors.push(`${model}: no image bytes in response`);
+      } catch (err: any) {
+        errors.push(`${model}: ${err?.message || err}`);
+        logger.warn(`Gemini image model ${model} error: ${err?.message || err}`);
+      }
+    }
+
+    for (const model of imagenModels) {
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:predict?key=${key}`;
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(25000),
+          body: JSON.stringify({
+            instances: [{ prompt: enhancedPrompt }],
+            parameters: {
+              sampleCount: 1,
+              aspectRatio: '1:1',
+            },
+          }),
+        });
+
+        if (!res.ok) {
+          const errText = await res.text().catch(() => '');
+          const shortErr = `${model} HTTP ${res.status}: ${errText.slice(0, 90)}`;
+          errors.push(shortErr);
+          logger.warn(`Imagen generation failed (${shortErr})`);
+          continue;
+        }
+
+        const data: any = await res.json();
+        const b64 = data?.predictions?.[0]?.bytesBase64Encoded;
+        if (b64 && typeof b64 === 'string') {
+          const buffer = Buffer.from(b64, 'base64');
+          const verifiedMime = detectImageMimeType(buffer);
+          if (verifiedMime) {
+            logger.info(`Successfully generated image via ${model} (${buffer.length} bytes)`);
+            return { buffer, mimeType: verifiedMime, engine: model };
+          }
+        }
+        errors.push(`${model}: no image bytes in response`);
+      } catch (err: any) {
+        errors.push(`${model}: ${err?.message || err}`);
+        logger.warn(`Imagen model ${model} error: ${err?.message || err}`);
+      }
+    }
+  }
+
+  return null;
+}
+
+// Convert HfInference output (Blob | dataUrl string | ArrayBuffer) to verified image Buffer
+async function decodeHfOutput(output: any): Promise<{ buffer: Buffer; mimeType: string } | null> {
+  if (!output) return null;
+  let buffer: Buffer | null = null;
+  if (typeof output === 'string' && output.startsWith('data:image/')) {
+    const base64 = output.split(',')[1];
+    if (base64) buffer = Buffer.from(base64, 'base64');
+  } else if (typeof output.arrayBuffer === 'function') {
+    const arrayBuf = await output.arrayBuffer();
+    buffer = Buffer.from(arrayBuf);
+  } else if (output instanceof ArrayBuffer) {
+    buffer = Buffer.from(output);
+  }
+  if (!buffer) return null;
+  const verifiedMime = detectImageMimeType(buffer);
+  return verifiedMime ? { buffer, mimeType: verifiedMime } : null;
+}
+
+// Generate image buffer using multi-engine pipeline (Gemini Native -> Imagen -> HF FLUX/SDXL -> Gradio -> Pollinations)
+async function fetchHuggingFaceImageBuffer(
+  enhancedPrompt: string
+): Promise<{ buffer: Buffer; mimeType: string; engine: string } | null> {
+  const errors: string[] = [];
+
+  // Engine 1: Google Gemini Native Image Generation & Imagen (highest logo/text fidelity, zero watermark)
+  const geminiResult = await tryGeminiImageBuffer(enhancedPrompt, errors);
+  if (geminiResult) {
+    recordImageStatus(true, geminiResult.engine, 'ok');
+    return geminiResult;
+  }
+
   const hfToken =
     env.HUGGINGFACE_API_KEY?.trim() ||
     process.env.HUGGINGFACE_API_KEY?.trim() ||
     process.env.HF_TOKEN?.trim() ||
     '';
 
-  // Method 1: Hugging Face Official Inference API with Black Forest Labs FLUX.1-schnell (Ultra fast ~4-8s, 8k true fidelity)
+  // Engine 2: Hugging Face Inference Providers (FLUX.1-schnell, FLUX.1-dev, SDXL 1.0)
   if (hfToken) {
-    try {
-      logger.info('Calling Hugging Face Inference API with FLUX.1-schnell (Black Forest Labs)...');
-      const hf = new HfInference(hfToken);
-      const blob: any = await hf.textToImage(
-        {
-          model: 'black-forest-labs/FLUX.1-schnell',
-          inputs: enhancedPrompt,
-        },
-        {
-          signal: AbortSignal.timeout(30000),
-        }
-      );
+    const hfAttempts: Array<{ model: string; provider: string; steps: number; guidance: number }> = [
+      { model: 'black-forest-labs/FLUX.1-schnell', provider: 'auto', steps: 4, guidance: 0.0 },
+      { model: 'black-forest-labs/FLUX.1-schnell', provider: 'wavespeed', steps: 4, guidance: 0.0 },
+      { model: 'black-forest-labs/FLUX.1-schnell', provider: 'replicate', steps: 4, guidance: 0.0 },
+      { model: 'stabilityai/stable-diffusion-xl-base-1.0', provider: 'auto', steps: 20, guidance: 7.0 },
+    ];
 
-      if (blob) {
-        const arrayBuf = await blob.arrayBuffer();
-        if (arrayBuf.byteLength > 1000) {
-          logger.info(`Successfully generated Black Forest Labs FLUX image (${arrayBuf.byteLength} bytes) in ultra-HD`);
-          return {
-            buffer: Buffer.from(arrayBuf),
-            mimeType: blob.type || 'image/jpeg',
-          };
+    const hf = new HfInference(hfToken);
+    let hfFatalAuthError = false;
+
+    for (const attempt of hfAttempts) {
+      if (hfFatalAuthError) break;
+      try {
+        logger.info(`Calling HF Inference (${attempt.model} via ${attempt.provider})...`);
+        const out: any = await hf.textToImage(
+          {
+            model: attempt.model,
+            provider: attempt.provider as any,
+            inputs: enhancedPrompt,
+            parameters: {
+              num_inference_steps: attempt.steps,
+              guidance_scale: attempt.guidance,
+            },
+          },
+          {
+            outputType: 'blob',
+            signal: AbortSignal.timeout(25000),
+          } as any
+        );
+
+        const decoded = await decodeHfOutput(out);
+        if (decoded) {
+          const engine = `hf:${attempt.model}`;
+          logger.info(`Successfully generated HF image via ${engine} (${decoded.buffer.length} bytes)`);
+          recordImageStatus(true, engine, 'ok');
+          return { ...decoded, engine };
+        }
+        errors.push(`hf:${attempt.model}/${attempt.provider}: invalid image bytes`);
+      } catch (err: any) {
+        const msg = String(err?.message || err);
+        errors.push(`hf:${attempt.model}/${attempt.provider}: ${msg.slice(0, 90)}`);
+        logger.warn(`HF ${attempt.model} (${attempt.provider}) error: ${msg.slice(0, 140)}`);
+        // Stop retrying HF providers immediately on invalid token / missing permission / exhausted credits
+        if (
+          /401|402|403|unauthorized|payment required|depleted|monthly included credits|sufficient permissions/i.test(
+            msg
+          )
+        ) {
+          hfFatalAuthError = true;
         }
       }
-    } catch (err: any) {
-      logger.warn(`Hugging Face FLUX.1-schnell API error: ${err?.message || err} — falling back to SDXL/Pollinations...`);
     }
+  } else {
+    errors.push('hf: missing token');
   }
 
-  // Method 2: Hugging Face Official Inference API with Stable Diffusion XL (SDXL 1.0)
-  if (hfToken) {
-    try {
-      logger.info('Calling Hugging Face Inference API with SDXL 1.0 backup...');
-      const hf = new HfInference(hfToken);
-      const blob: any = await hf.textToImage(
-        {
-          model: 'stabilityai/stable-diffusion-xl-base-1.0',
-          inputs: enhancedPrompt,
-        },
-        {
-          signal: AbortSignal.timeout(20000),
-        }
-      );
-
-      if (blob) {
-        const arrayBuf = await blob.arrayBuffer();
-        if (arrayBuf.byteLength > 1000) {
-          logger.info(`Successfully generated SDXL backup image (${arrayBuf.byteLength} bytes)`);
-          return {
-            buffer: Buffer.from(arrayBuf),
-            mimeType: blob.type || 'image/jpeg',
-          };
-        }
-      }
-    } catch (err: any) {
-      logger.warn(`Hugging Face SDXL API error: ${err?.message || err}`);
-    }
-  }
-
-  // Method 3: Ultra-Fast High-Definition FLUX via Pollinations AI (~2.5s - 3.5s, 100% Free & Unlimited)
+  // Engine 3: Hugging Face Gradio Space (black-forest-labs/FLUX.1-schnell) with strict 25s timeout
   try {
-    logger.info('Calling fallback FLUX image engine (Pollinations AI)...');
-    const seed = Math.floor(Math.random() * 10000000);
-    const pollinationsUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(enhancedPrompt)}?model=flux&width=1024&height=1024&seed=${seed}&nologo=true`;
-    const res = await fetch(pollinationsUrl, { signal: AbortSignal.timeout(9000) });
-    if (res.ok) {
+    logger.info('Calling Hugging Face Gradio Space FLUX.1-schnell...');
+    const gradioTask = async () => {
+      const client = await Client.connect(
+        'black-forest-labs/FLUX.1-schnell',
+        hfToken ? { token: hfToken as any } : undefined
+      );
+      const result = await client.predict('/infer', {
+        prompt: enhancedPrompt,
+        seed: Math.floor(Math.random() * 10000000),
+        randomize_seed: true,
+        width: 1024,
+        height: 1024,
+        num_inference_steps: 4,
+      });
+      const imgData = (result.data as any[])?.[0];
+      const outputUrl = imgData?.url || imgData?.path;
+      if (!outputUrl || typeof outputUrl !== 'string') return null;
+
+      const res = await fetch(outputUrl, { signal: AbortSignal.timeout(15000) });
+      if (!res.ok) return null;
       const arrayBuf = await res.arrayBuffer();
-      if (arrayBuf.byteLength > 1000) {
-        logger.info(`Successfully generated fallback FLUX image (${arrayBuf.byteLength} bytes)`);
-        return {
-          buffer: Buffer.from(arrayBuf),
-          mimeType: res.headers.get('content-type') || 'image/jpeg',
-        };
+      const buffer = Buffer.from(arrayBuf);
+      const verifiedMime = detectImageMimeType(buffer);
+      return verifiedMime ? { buffer, mimeType: verifiedMime } : null;
+    };
+
+    const gradioResult = await Promise.race([
+      gradioTask().catch((err: any) => {
+        const msg = String(err?.message || err);
+        errors.push(`gradio: ${msg.slice(0, 90)}`);
+        logger.warn(`Hugging Face Gradio Space error: ${msg.slice(0, 140)}`);
+        return null;
+      }),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 25000)),
+    ]);
+
+    if (gradioResult) {
+      logger.info(`Successfully generated Gradio FLUX image (${gradioResult.buffer.length} bytes)`);
+      recordImageStatus(true, 'gradio:FLUX.1-schnell', 'ok');
+      return { ...gradioResult, engine: 'gradio:FLUX.1-schnell' };
+    }
+    errors.push('gradio:FLUX.1-schnell: empty or timed out');
+  } catch (err: any) {
+    const msg = String(err?.message || err);
+    errors.push(`gradio: ${msg.slice(0, 90)}`);
+    logger.warn(`Hugging Face Gradio Space error: ${msg.slice(0, 140)}`);
+  }
+
+  // Engine 4: Pollinations AI fallback (last resort — validate real image bytes & longer timeout)
+  try {
+    logger.info('Calling fallback image engine (Pollinations AI)...');
+    const seed = Math.floor(Math.random() * 10000000);
+    const pollinationsUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(enhancedPrompt)}?model=flux&width=1024&height=1024&seed=${seed}&enhance=true&nologo=true&private=true`;
+    const res = await fetch(pollinationsUrl, { signal: AbortSignal.timeout(25000) });
+    if (res.ok) {
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (contentType.startsWith('image/')) {
+        const arrayBuf = await res.arrayBuffer();
+        const buffer = Buffer.from(arrayBuf);
+        const verifiedMime = detectImageMimeType(buffer);
+        if (verifiedMime) {
+          logger.info(`Successfully generated Pollinations FLUX image (${buffer.length} bytes)`);
+          recordImageStatus(true, 'pollinations:flux', 'ok');
+          return { buffer, mimeType: verifiedMime, engine: 'pollinations:flux' };
+        }
       }
+      errors.push(`pollinations: unexpected content-type ${contentType || 'unknown'}`);
+    } else {
+      errors.push(`pollinations: HTTP ${res.status}`);
+      logger.warn(`Pollinations returned HTTP ${res.status}`);
     }
   } catch (pollErr: any) {
-    logger.warn(`Fast FLUX engine error (${pollErr?.message || pollErr})`);
+    errors.push(`pollinations: ${pollErr?.message || pollErr}`);
+    logger.warn(`Pollinations image engine error (${pollErr?.message || pollErr})`);
   }
 
-  // Method 3: Hugging Face Gradio Space (black-forest-labs/FLUX.1-schnell)
-  try {
-    logger.info('Calling Hugging Face Gradio Space FLUX.1-schnell backup...');
-    const client = await Client.connect('black-forest-labs/FLUX.1-schnell', hfToken ? { token: hfToken as any } : undefined);
-    const result = await client.predict('/infer', {
-      prompt: enhancedPrompt,
-      seed: Math.floor(Math.random() * 10000000),
-      randomize_seed: true,
-      width: 1024,
-      height: 1024,
-      num_inference_steps: 4,
-    });
-
-    const imgData = (result.data as any[])?.[0];
-    const outputUrl = imgData?.url || imgData?.path;
-
-    if (outputUrl && typeof outputUrl === 'string') {
-      const res = await fetch(outputUrl);
-      if (res.ok) {
-        const arrayBuf = await res.arrayBuffer();
-        if (arrayBuf.byteLength > 1000) {
-          return {
-            buffer: Buffer.from(arrayBuf),
-            mimeType: res.headers.get('content-type') || 'image/webp',
-          };
-        }
-      }
-    }
-  } catch (err: any) {
-    logger.warn(`Hugging Face Gradio Space error: ${err?.message || err}`);
-  }
-
+  const summary = errors.slice(0, 6).join(' | ');
+  logger.error(`All image generation engines failed: ${summary}`);
+  recordImageStatus(false, 'none', summary || 'all engines failed');
   return null;
 }
 
-// Generate AI image using Hugging Face FLUX with pure ChatGPT-Grade Experience
+// Generate AI image with multi-engine fallback and honest failure reporting (never fake success!)
 export async function generateAIImage(prompt: string, userName: string): Promise<AIResponseResult> {
   const plan = await planMetaAiImage(prompt, userName);
   const imageResult = await fetchHuggingFaceImageBuffer(plan.enhancedPrompt);
+
+  const isHindi = /kar\s+dejie|kar\s+do|banao|chahiye|chiye|dejiye|karo|dikhao|kheecho/i.test(prompt);
+
+  // Never pretend an image was generated when all engines failed!
+  if (!imageResult) {
+    const errorText = isHindi
+      ? `Maaf kijiye **${userName}**! Abhi image generation service temporarily unavailable hai (provider limit ya API credit issue ki wajah se image render nahi ho saki). Please 1 minute baad dobara try karein ya backend me valid image API quota verify karein.`
+      : `Sorry **${userName}**! Image generation is temporarily unavailable right now (provider rate limit or API credit/quota exhausted, so no image could be rendered). Please try again in a minute or check your Gemini / Hugging Face API key quota.`;
+
+    return {
+      text: errorText,
+      attachments: [],
+    };
+  }
 
   const uploadsDir = path.join(process.cwd(), 'uploads');
   if (!fs.existsSync(uploadsDir)) {
     fs.mkdirSync(uploadsDir, { recursive: true });
   }
 
-  let fileUrl = '';
-  let fileName = `${plan.subjectTitle.slice(0, 30).replace(/[^a-zA-Z0-9_-]/g, '_') || 'ai-image'}.webp`;
-  let fileSize = 0;
-  let mimeType = 'image/webp';
+  const mimeType = imageResult.mimeType;
+  const ext = mimeType.includes('png') ? 'png' : mimeType.includes('jpeg') || mimeType.includes('jpg') ? 'jpg' : 'webp';
+  const fileName = `${plan.subjectTitle.slice(0, 30).replace(/[^a-zA-Z0-9_-]/g, '_') || 'ai-image'}.${ext}`;
+  const savedDiskName = `ai-img-${Date.now()}-${Math.random().toString(36).substring(2, 7)}.${ext}`;
+  const filePath = path.join(uploadsDir, savedDiskName);
 
-  if (imageResult) {
-    mimeType = imageResult.mimeType;
-    const ext = mimeType.includes('png') ? 'png' : mimeType.includes('jpeg') || mimeType.includes('jpg') ? 'jpg' : 'webp';
-    fileName = `${plan.subjectTitle.slice(0, 30).replace(/[^a-zA-Z0-9_-]/g, '_') || 'ai-image'}.${ext}`;
-    const savedDiskName = `ai-img-${Date.now()}-${Math.random().toString(36).substring(2, 7)}.${ext}`;
-    const filePath = path.join(uploadsDir, savedDiskName);
+  await fs.promises.writeFile(filePath, imageResult.buffer);
+  const fileUrl = `/uploads/${savedDiskName}`;
+  const fileSize = imageResult.buffer.length;
+  logger.info(`Saved generated AI image (${imageResult.engine}) to ${filePath} (${fileSize} bytes)`);
 
-    await fs.promises.writeFile(filePath, imageResult.buffer);
-    fileUrl = `/uploads/${savedDiskName}`;
-    fileSize = imageResult.buffer.length;
-    logger.info(`Saved generated AI image to ${filePath} (${fileSize} bytes)`);
-
-    // Resilient DB Persistence for AI images on ephemeral container restarts
-    try {
-      await prisma.fileUpload.upsert({
-        where: { filename: savedDiskName },
-        update: {
-          mimeType,
-          size: fileSize,
-          data: new Uint8Array(imageResult.buffer),
-        },
-        create: {
-          filename: savedDiskName,
-          mimeType,
-          size: fileSize,
-          data: new Uint8Array(imageResult.buffer),
-        },
-      });
-      logger.info(`Persisted AI image ${savedDiskName} to database`);
-    } catch (dbErr) {
-      logger.error('Failed to backup AI image to database:', dbErr);
-    }
+  // Resilient DB Persistence for AI images on ephemeral container restarts
+  try {
+    await prisma.fileUpload.upsert({
+      where: { filename: savedDiskName },
+      update: {
+        mimeType,
+        size: fileSize,
+        data: new Uint8Array(imageResult.buffer),
+      },
+      create: {
+        filename: savedDiskName,
+        mimeType,
+        size: fileSize,
+        data: new Uint8Array(imageResult.buffer),
+      },
+    });
+    logger.info(`Persisted AI image ${savedDiskName} to database`);
+  } catch (dbErr) {
+    logger.error('Failed to backup AI image to database:', dbErr);
   }
-
-  // Format cleanly like ChatGPT / DALL-E (Zero third-party credits, dynamic contextual suggestions)
-  const isHindi = /kar\s+dejie|kar\s+do|banao|chahiye|dejiye|karo|dikhao|kheecho/i.test(prompt);
 
   const followUpBullets = plan.metaAiFollowUps && plan.metaAiFollowUps.length > 0
     ? plan.metaAiFollowUps.map((item) => `• ✦ ${item}`).join('\n')
@@ -626,21 +867,21 @@ export async function generateAIImage(prompt: string, userName: string): Promise
 
   const text = `${plan.metaAiGreeting}
 
-${fileUrl ? `![${plan.subjectTitle}](${fileUrl})\n\n` : ''}${plan.metaAiHighlights ? `${plan.metaAiHighlights}` : ''}${followUpSection}`;
+![${plan.subjectTitle}](${fileUrl})
+
+${plan.metaAiHighlights ? `${plan.metaAiHighlights}` : ''}${followUpSection}`;
 
   return {
     text,
-    attachments: fileUrl
-      ? [
-          {
-            fileName,
-            fileUrl,
-            fileType: 'IMAGE',
-            fileSize,
-            mimeType,
-          },
-        ]
-      : [],
+    attachments: [
+      {
+        fileName,
+        fileUrl,
+        fileType: 'IMAGE',
+        fileSize,
+        mimeType,
+      },
+    ],
   };
 }
 
