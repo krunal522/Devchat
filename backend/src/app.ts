@@ -99,6 +99,9 @@ app.use('/api', apiLimiter);
 app.get(['/health', '/api/health'], (_req, res) => {
   const k = (env.GEMINI_API_KEY || process.env.GEMINI_API_KEY || '').trim();
   const hf = (env.HUGGINGFACE_API_KEY || process.env.HUGGINGFACE_API_KEY || process.env.HF_TOKEN || '').trim();
+  const cfAcc = (env.CLOUDFLARE_ACCOUNT_ID || process.env.CLOUDFLARE_ACCOUNT_ID || '').trim();
+  const cfTok = (env.CLOUDFLARE_API_TOKEN || process.env.CLOUDFLARE_API_TOKEN || '').trim();
+  const hasCf = Boolean(cfAcc && cfTok);
   res.json({
     success: true,
     data: {
@@ -109,7 +112,12 @@ app.get(['/health', '/api/health'], (_req, res) => {
       hasGeminiKey: Boolean(k),
       geminiKeyPrefix: k ? `${k.substring(0, 7)}...${k.slice(-4)}` : 'MISSING',
       hasHfKey: Boolean(hf),
-      imageEngine: hf ? 'Gemini Image / FLUX.1 (Multi-Engine)' : 'Gemini Image / Pollinations (Multi-Engine)',
+      hasCloudflareAI: hasCf,
+      imageEngine: hasCf
+        ? 'Cloudflare Workers AI FLUX.1-schnell (Zero-Watermark)'
+        : hf
+          ? 'Gemini Image / HF FLUX.1 (Multi-Engine)'
+          : 'Gemini Image / Gradio FLUX.1',
       lastImageStatus: getLastImageStatus(),
     },
   });

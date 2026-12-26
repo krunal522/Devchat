@@ -23,6 +23,8 @@ const envSchema = z.object({
   GEMINI_API_KEY: z.string().optional().default(''),
   GEMINI_API_KEY_2: z.string().optional().default(''),
   HUGGINGFACE_API_KEY: z.string().optional().default(''),
+  CLOUDFLARE_ACCOUNT_ID: z.string().optional().default(''),
+  CLOUDFLARE_API_TOKEN: z.string().optional().default(''),
 });
 
 const parsed = envSchema.safeParse(process.env);
@@ -44,6 +46,8 @@ export const env = parsed.success
       GEMINI_API_KEY: process.env.GEMINI_API_KEY || '',
       GEMINI_API_KEY_2: process.env.GEMINI_API_KEY_2 || '',
       HUGGINGFACE_API_KEY: process.env.HUGGINGFACE_API_KEY || process.env.HF_TOKEN || '',
+      CLOUDFLARE_ACCOUNT_ID: process.env.CLOUDFLARE_ACCOUNT_ID || '',
+      CLOUDFLARE_API_TOKEN: process.env.CLOUDFLARE_API_TOKEN || '',
     };
 
 export type Env = typeof env;

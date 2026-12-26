@@ -640,13 +640,76 @@ async function decodeHfOutput(output: any): Promise<{ buffer: Buffer; mimeType: 
   return verifiedMime ? { buffer, mimeType: verifiedMime } : null;
 }
 
-// Generate image buffer using multi-engine pipeline (Gemini Native -> Imagen -> HF FLUX/SDXL -> Gradio -> Pollinations)
+// Engine: Cloudflare Workers AI FLUX.1-schnell (Free 10,000 Neurons/day, zero watermark, ~2-4s)
+async function tryCloudflareFluxBuffer(
+  enhancedPrompt: string,
+  errors: string[]
+): Promise<{ buffer: Buffer; mimeType: string; engine: string } | null> {
+  const accountId = (env.CLOUDFLARE_ACCOUNT_ID || process.env.CLOUDFLARE_ACCOUNT_ID || '').trim();
+  const apiToken = (env.CLOUDFLARE_API_TOKEN || process.env.CLOUDFLARE_API_TOKEN || '').trim();
+  if (!accountId || !apiToken) {
+    errors.push('cf: missing credentials');
+    return null;
+  }
+
+  try {
+    logger.info('Calling Cloudflare Workers AI (@cf/black-forest-labs/flux-1-schnell)...');
+    const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/@cf/black-forest-labs/flux-1-schnell`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiToken}`,
+        'Content-Type': 'application/json',
+      },
+      signal: AbortSignal.timeout(25000),
+      body: JSON.stringify({
+        prompt: enhancedPrompt.slice(0, 2048),
+        steps: 4,
+      }),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      const shortErr = `cf:flux HTTP ${res.status}: ${errText.slice(0, 100)}`;
+      errors.push(shortErr);
+      logger.warn(`Cloudflare Workers AI failed (${shortErr})`);
+      return null;
+    }
+
+    const data: any = await res.json();
+    const b64 = data?.result?.image;
+    if (b64 && typeof b64 === 'string') {
+      const buffer = Buffer.from(b64, 'base64');
+      const verifiedMime = detectImageMimeType(buffer);
+      if (verifiedMime) {
+        logger.info(`Successfully generated Cloudflare FLUX.1-schnell image (${buffer.length} bytes)`);
+        return { buffer, mimeType: verifiedMime, engine: 'cloudflare:flux-1-schnell' };
+      }
+    }
+    errors.push('cf:flux: no valid image bytes in response');
+  } catch (err: any) {
+    const msg = String(err?.message || err);
+    errors.push(`cf:flux: ${msg.slice(0, 90)}`);
+    logger.warn(`Cloudflare Workers AI error: ${msg.slice(0, 140)}`);
+  }
+
+  return null;
+}
+
+// Generate image buffer using multi-engine pipeline (Cloudflare FLUX.1 -> Gemini Native -> HF FLUX/SDXL -> Gradio)
 async function fetchHuggingFaceImageBuffer(
   enhancedPrompt: string
 ): Promise<{ buffer: Buffer; mimeType: string; engine: string } | null> {
   const errors: string[] = [];
 
-  // Engine 1: Google Gemini Native Image Generation & Imagen (highest logo/text fidelity, zero watermark)
+  // Engine 1: Cloudflare Workers AI FLUX.1-schnell (fast 2-4s, free daily tier, ZERO watermark)
+  const cfResult = await tryCloudflareFluxBuffer(enhancedPrompt, errors);
+  if (cfResult) {
+    recordImageStatus(true, cfResult.engine, 'ok');
+    return cfResult;
+  }
+
+  // Engine 2: Google Gemini Native Image Generation & Imagen (highest logo/text fidelity when billing/quota active)
   const geminiResult = await tryGeminiImageBuffer(enhancedPrompt, errors);
   if (geminiResult) {
     recordImageStatus(true, geminiResult.engine, 'ok');
@@ -765,34 +828,6 @@ async function fetchHuggingFaceImageBuffer(
     const msg = String(err?.message || err);
     errors.push(`gradio: ${msg.slice(0, 90)}`);
     logger.warn(`Hugging Face Gradio Space error: ${msg.slice(0, 140)}`);
-  }
-
-  // Engine 4: Pollinations AI fallback (last resort — validate real image bytes & longer timeout)
-  try {
-    logger.info('Calling fallback image engine (Pollinations AI)...');
-    const seed = Math.floor(Math.random() * 10000000);
-    const pollinationsUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(enhancedPrompt)}?model=flux&width=1024&height=1024&seed=${seed}&enhance=true&nologo=true&private=true`;
-    const res = await fetch(pollinationsUrl, { signal: AbortSignal.timeout(25000) });
-    if (res.ok) {
-      const contentType = (res.headers.get('content-type') || '').toLowerCase();
-      if (contentType.startsWith('image/')) {
-        const arrayBuf = await res.arrayBuffer();
-        const buffer = Buffer.from(arrayBuf);
-        const verifiedMime = detectImageMimeType(buffer);
-        if (verifiedMime) {
-          logger.info(`Successfully generated Pollinations FLUX image (${buffer.length} bytes)`);
-          recordImageStatus(true, 'pollinations:flux', 'ok');
-          return { buffer, mimeType: verifiedMime, engine: 'pollinations:flux' };
-        }
-      }
-      errors.push(`pollinations: unexpected content-type ${contentType || 'unknown'}`);
-    } else {
-      errors.push(`pollinations: HTTP ${res.status}`);
-      logger.warn(`Pollinations returned HTTP ${res.status}`);
-    }
-  } catch (pollErr: any) {
-    errors.push(`pollinations: ${pollErr?.message || pollErr}`);
-    logger.warn(`Pollinations image engine error (${pollErr?.message || pollErr})`);
   }
 
   const summary = errors.slice(0, 6).join(' | ');
