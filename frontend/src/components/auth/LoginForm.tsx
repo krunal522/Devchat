@@ -74,16 +74,15 @@ export function LoginForm() {
     try {
       await login(identifier.trim(), password);
     } catch (err: any) {
-      const msg = err.response?.data?.error?.message || err.message || '';
-      if (msg.toLowerCase().includes('password')) {
-        setErrors({
-          password: 'Incorrect password. Please verify your password.',
-        });
-      } else {
-        setErrors({
-          identifier: msg || 'Invalid email or password. Please try again.',
-        });
-      }
+      const serverMsg = err.response?.data?.error?.message;
+      const fallbackMsg =
+        err.code === 'ECONNABORTED'
+          ? 'Server is taking too long to respond. Please try again in a moment.'
+          : !err.response
+            ? 'Unable to reach the backend server. Please check your connection and try again.'
+            : 'Invalid email or password. Please try again.';
+      const msg = serverMsg || fallbackMsg;
+      setErrors({ identifier: msg });
     } finally {
       setIsSubmitting(false);
     }
@@ -95,15 +94,26 @@ export function LoginForm() {
     try {
       await login(userEmail, 'Password123');
     } catch (err: any) {
-      // Automatic retry after 3s if backend was sleeping on Render
+      const status = err.response?.status;
+      // Do not retry on explicit client/auth errors (400/401/403/429)
+      if (status && status >= 400 && status < 500) {
+        setErrors({
+          identifier: err.response?.data?.error?.message || 'Unable to sign in with demo account.',
+        });
+        return;
+      }
+      // Single quick retry after 2s for transient network glitches or Render wakeup
       try {
-        await new Promise((resolve) => setTimeout(resolve, 3000));
+        await new Promise((resolve) => setTimeout(resolve, 2000));
         await login(userEmail, 'Password123');
       } catch (retryErr: any) {
         const serverMsg = retryErr.response?.data?.error?.message;
-        setErrors({
-          identifier: serverMsg || 'Connecting to backend took longer than expected. Please try signing in again.',
-        });
+        const msg =
+          serverMsg ||
+          (retryErr.code === 'ECONNABORTED'
+            ? 'Server is taking too long to respond. Please try signing in again.'
+            : 'Unable to reach the backend server. Please try again in a moment.');
+        setErrors({ identifier: msg });
       }
     } finally {
       setDemoLoading(null);

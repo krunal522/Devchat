@@ -10,7 +10,8 @@ export const registerSchema = z.object({
     .string()
     .min(2, 'Username must be at least 2 characters')
     .max(50, 'Username must be at most 50 characters')
-    .transform((v) => v.toLowerCase().trim().replace(/\s+/g, '_').replace(/[^a-zA-Z0-9_-]/g, '')),
+    .transform((v) => v.toLowerCase().trim().replace(/\s+/g, '_').replace(/[^a-zA-Z0-9_-]/g, ''))
+    .pipe(z.string().min(2, 'Username must contain at least 2 letters or numbers')),
   displayName: z
     .string()
     .min(1, 'Display name is required')

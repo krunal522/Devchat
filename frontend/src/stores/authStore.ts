@@ -19,8 +19,19 @@ import { initSocket, destroySocket, getSocket } from '../services/socketManager'
 import { notificationService } from '../services/notificationService';
 
 import { userApi } from '../services/userApi';
-import { useToastStore } from './toastStore';
 import { useChatStore } from './chatStore';
+
+function getAuthErrorMessage(error: any, fallback: string): string {
+  const serverMessage = error?.response?.data?.error?.message;
+  if (serverMessage) return serverMessage;
+  if (error?.code === 'ECONNABORTED') {
+    return 'Server is taking too long to respond. Please try again in a moment.';
+  }
+  if (!error?.response) {
+    return 'Unable to reach the backend server. Please check your connection and try again.';
+  }
+  return fallback;
+}
 
 interface AuthState {
   user: User | null;
@@ -36,9 +47,9 @@ interface AuthState {
   clearError: () => void;
 }
 
-export const useAuthStore = create<AuthState>((set) => ({
+export const useAuthStore = create<AuthState>((set, get) => ({
   user: null,
-  isAuthenticated: !!localStorage.getItem('accessToken'),
+  isAuthenticated: false,
   isLoading: true,
   error: null,
 
@@ -68,7 +79,7 @@ export const useAuthStore = create<AuthState>((set) => ({
       notificationService.requestPermission();
       set({ user: data.user, isAuthenticated: true, isLoading: false });
     } catch (error: any) {
-      const message = error.response?.data?.error?.message || 'Invalid email/username or password';
+      const message = getAuthErrorMessage(error, 'Invalid email/username or password');
       set({ error: message, isLoading: false });
       throw error;
     }
@@ -92,7 +103,7 @@ export const useAuthStore = create<AuthState>((set) => ({
       initSocket(data.accessToken);
       set({ user: data.user, isAuthenticated: true, isLoading: false });
     } catch (error: any) {
-      const message = error.response?.data?.error?.message || 'Registration failed';
+      const message = getAuthErrorMessage(error, 'Registration failed');
       set({ error: message, isLoading: false });
       throw error;
     }
@@ -166,8 +177,12 @@ export const useAuthStore = create<AuthState>((set) => ({
         localStorage.removeItem('refreshToken');
         set({ user: null, isAuthenticated: false, isLoading: false });
       } else {
-        // Keep active session during temporary network/server glitches
-        set({ isLoading: false });
+        // Keep stored tokens for retry, but never render Chat with user === null
+        set({
+          isAuthenticated: Boolean(get().user),
+          isLoading: false,
+          error: get().user ? null : getAuthErrorMessage(err, 'Unable to verify session.'),
+        });
       }
     } finally {
       set({ isLoading: false });

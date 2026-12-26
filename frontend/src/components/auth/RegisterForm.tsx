@@ -78,7 +78,13 @@ export function RegisterForm() {
       setRegisteredName(name);
       setRegistered(true);
     } catch (err: any) {
-      const msg = err.response?.data?.error?.message || 'Failed to create account. Please try again.';
+      const msg =
+        err.response?.data?.error?.message ||
+        (err.code === 'ECONNABORTED'
+          ? 'Server is taking too long to respond. Please try again in a moment.'
+          : !err.response
+            ? 'Unable to reach the backend server. Please check your connection and try again.'
+            : 'Failed to create account. Please try again.');
       setFormError(msg);
     }
   };
